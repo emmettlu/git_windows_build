@@ -1,0 +1,60 @@
+--- a/scripts/build.py
++++ b/scripts/build.py
+@@ -41,7 +41,7 @@
+ # triplets are /MD so the CRT linkage matches. This drops zlib1.dll and
+ # iconv-2.dll from git.exe's import table, which is what lets wpm place the
+ # bare git.exe in the shared <root>/usr/bin with no DLL search-path setup.
+-VCPKG_STATIC_INSTALLED = VCPKG_ROOT / "installed" / "x64-windows-static-md"
++VCPKG_STATIC_INSTALLED = VCPKG_ROOT / "installed" / "x64-windows-static"
+ ARCH_FLAG = []
+ ARCH_NAME = "x64"
+
+@@ -55,7 +55,7 @@
+     BUILD = ROOT / f"build-{arch}"
+     DIST = ROOT / f"dist-{arch}"
+     VCPKG_INSTALLED = VCPKG_ROOT / "installed" / f"{arch}-windows"
+-    VCPKG_STATIC_INSTALLED = VCPKG_ROOT / "installed" / f"{arch}-windows-static-md"
++    VCPKG_STATIC_INSTALLED = VCPKG_ROOT / "installed" / f"{arch}-windows-static"
+     ARCH_FLAG = ["-A", arch.upper()]
+
+
+@@ -302,8 +302,7 @@
+     BUILD.mkdir(exist_ok=True)
+     # Static zlib/iconv first in the search path (see VCPKG_STATIC_INSTALLED);
+     # curl/EXPAT resolve from the dynamic triplet.
+-    prefix_path = os.pathsep.join(
+-        [VCPKG_STATIC_INSTALLED.as_posix(), VCPKG_INSTALLED.as_posix()])
++    prefix_path = VCPKG_STATIC_INSTALLED.as_posix()
+     # Reproducible, path-clean binaries:
+     #   /pathmap  rewrites the absolute source root baked into __FILE__ by
+     #             die()/BUG() (248 strings like "D:/repo/niu-git/src/http.c",
+@@ -327,6 +326,9 @@
+         # static-md one and the import table keeps zlib1.dll/iconv-2.dll.
+         "-UZLIB*", "-UIconv*",
+         "-DUSE_VCPKG=OFF",
++        f"-DSTATIC_ROOT={prefix_path}",
++        "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded",
++        "-DCMAKE_DISABLE_FIND_PACKAGE_PkgConfig=ON",
+         "-DSKIP_DASHED_BUILT_INS=ON",
+         "-DBUILD_TESTING=OFF",
+         "-DZLIB_USE_STATIC_LIBS=ON",
+@@ -572,6 +574,7 @@
+     ap.add_argument("--entry-only", action="store_true",
+                     help="only build the root entry launcher into dist/")
+     ap.add_argument("--arch", choices=["x64", "arm64"], default="x64")
++    ap.add_argument("--single-file", action="store_true")
+     args = ap.parse_args()
+
+     use_arch(args.arch)
+@@ -585,6 +588,11 @@
+     stamp_version()
+     if not args.skip_configure:
+         configure()
++    if args.single_file:
++        run(["cmake", "--build", BUILD, "--config", "Release", "--target", "git"])
++        DIST.mkdir(exist_ok=True)
++        shutil.copy2(BUILD / "git.exe", DIST / "git.exe")
++        return
+     build()
+     link_server_dashed()
+     install_perl_shim()

@@ -1,0 +1,262 @@
+From: emmettlu
+Subject: [PATCH] Build a standalone native Windows Git with Schannel
+
+Keep the HTTP transport and credential helper in git.exe. Re-enter
+the executable for local transport without requiring a shell, and use
+the executable directory as the runtime prefix. Respect explicit
+template directories but omit the install-time template defaults.
+
+--- a/exec-cmd.c
++++ b/exec-cmd.c
+@@ -45,21 +45,8 @@
+
+ static const char *system_prefix(void)
+ {
+-	static const char *prefix;
+-
+ 	assert(executable_dirname);
+-	assert(is_absolute_path(executable_dirname));
+-
+-	if (!prefix &&
+-	    !(prefix = strip_path_suffix(executable_dirname, GIT_EXEC_PATH)) &&
+-	    !(prefix = strip_path_suffix(executable_dirname, BINDIR)) &&
+-	    !(prefix = strip_path_suffix(executable_dirname, "git"))) {
+-		prefix = FALLBACK_RUNTIME_PREFIX;
+-		trace_printf("RUNTIME_PREFIX requested, "
+-				"but prefix computation failed.  "
+-				"Using static fallback '%s'.\n", prefix);
+-	}
+-	return prefix;
++	return executable_dirname;
+ }
+
+ /*
+@@ -317,7 +304,7 @@
+ 		if (env && *env)
+ 			exec_path_value = xstrdup(env);
+ 		else
+-			exec_path_value = system_path(GIT_EXEC_PATH);
++			exec_path_value = xstrdup(executable_dirname);
+ 	}
+ 	return exec_path_value;
+ }
+--- a/setup.c
++++ b/setup.c
+@@ -2335,14 +2335,7 @@
+ 		}
+ 		template_dir = data.path;
+ 	}
+-	if (!template_dir) {
+-		static char *dir;
+-
+-		if (!dir)
+-			dir = system_path(DEFAULT_GIT_TEMPLATE_DIR);
+-		template_dir = dir;
+-	}
+-	return template_dir;
++	return template_dir ? template_dir : "";
+ }
+
+ #ifdef NO_TRUSTABLE_FILEMODE
+--- a/run-command.c
++++ b/run-command.c
+@@ -287,6 +287,8 @@
+ 	 * treat a NULL return as "there is no shell" and fail cleanly.
+ 	 */
+ 	char *p = locate_in_PATH("sh");
++	if (!p)
++		p = locate_in_PATH("brush");
+ 	if (p)
+ 		convert_slashes(p);
+ 	return p;
+--- a/connect.c
++++ b/connect.c
+@@ -1528,7 +1528,17 @@
+ 					     version);
+ 			}
+ 		}
+-		strvec_push(&conn->args, cmd.buf);
++		if ((scheme == URL_SCHEME_FILE || scheme == URL_SCHEME_LOCAL) &&
++		    (!strcmp(prog, "git-upload-pack") ||
++		     !strcmp(prog, "git-receive-pack") ||
++		     !strcmp(prog, "git-upload-archive"))) {
++			conn->use_shell = 0;
++			conn->git_cmd = 1;
++			strvec_push(&conn->args, prog + 4);
++			strvec_push(&conn->args, path);
++		} else {
++			strvec_push(&conn->args, cmd.buf);
++		}
+
+ 		if (start_command(conn))
+ 			die(_("unable to fork"));
+--- a/http.c
++++ b/http.c
+@@ -1454,6 +1454,8 @@
+ 	free(normalized_url);
+ 	string_list_clear(&config.vars, 1);
+
++	if (!http_ssl_backend)
++		http_ssl_backend = xstrdup("schannel");
+ 	if (http_ssl_backend) {
+ 		const curl_ssl_backend **backends;
+ 		struct strbuf buf = STRBUF_INIT;
+@@ -1492,6 +1494,12 @@
+
+ 	if (curl_global_init(CURL_GLOBAL_ALL) != CURLE_OK)
+ 		die("curl_global_init failed");
++	{
++		const char *tls = curl_version_info(CURLVERSION_NOW)->ssl_version;
++		if (!tls || strcasecmp(tls, "Schannel"))
++			die("expected Schannel for HTTPS");
++		trace_printf("HTTPS backend: %s\n", tls);
++	}
+
+ #ifdef GIT_CURL_HAVE_GLOBAL_TRACE
+ 	{
+--- a/remote-curl.c
++++ b/remote-curl.c
+@@ -1549,7 +1549,7 @@
+ 	return 0;
+ }
+
+-int cmd_main(int argc, const char **argv)
++int standalone_remote_curl(int argc, const char **argv)
+ {
+ 	struct strbuf buf = STRBUF_INIT;
+ 	int nongit;
+--- a/contrib/credential/wincred/git-credential-wincred.c
++++ b/contrib/credential/wincred/git-credential-wincred.c
+@@ -319,7 +319,7 @@
+ 	free(buf);
+ }
+
+-int main(int argc, char *argv[])
++int standalone_wincred(int argc, const char **argv)
+ {
+ 	const char *usage =
+ 	    "usage: git credential-wincred <get|store|erase>\n";
+--- a/credential.c
++++ b/credential.c
+@@ -453,8 +453,16 @@
+ 	struct child_process helper = CHILD_PROCESS_INIT;
+ 	FILE *fp;
+
+-	strvec_push(&helper.args, cmd);
+-	helper.use_shell = 1;
++	const char *operation;
++	if (skip_prefix(cmd, "git credential-wincred ", &operation) &&
++	    (!strcmp(operation, "get") || !strcmp(operation, "store") ||
++	     !strcmp(operation, "erase"))) {
++		helper.git_cmd = 1;
++		strvec_pushl(&helper.args, "credential-wincred", operation, NULL);
++	} else {
++		strvec_push(&helper.args, cmd);
++		helper.use_shell = 1;
++	}
+ 	helper.in = -1;
+ 	if (want_output)
+ 		helper.out = -1;
+--- a/git.c
++++ b/git.c
+@@ -920,6 +920,9 @@
+ 	return done_alias;
+ }
+
++int standalone_remote_curl(int argc, const char **argv);
++int standalone_wincred(int argc, const char **argv);
++
+ int cmd_main(int argc, const char **argv)
+ {
+ 	struct strvec args = STRVEC_INIT;
+@@ -984,8 +987,20 @@
+ 	 */
+ 	setup_path();
+
+-	for (int i = 0; i < argc; i++)
+-		strvec_push(&args, argv[i]);
++	if (!strcmp(cmd, "remote-https") || !strcmp(cmd, "remote-http") ||
++	    !strcmp(cmd, "remote-ftp") || !strcmp(cmd, "remote-ftps"))
++		return standalone_remote_curl(argc, argv);
++	if (!strcmp(cmd, "credential-wincred"))
++		return standalone_wincred(argc, argv);
++
++	if (!strcmp(cmd, "submodule")) {
++		strvec_push(&args, "submodule--helper");
++		if (argc == 1)
++			strvec_push(&args, "status");
++		strvec_pushv(&args, argv + 1);
++	} else {
++		strvec_pushv(&args, argv);
++	}
+
+ 	while (1) {
+ 		int was_alias = run_argv(&args);
+--- a/contrib/buildsystems/CMakeLists.txt
++++ b/contrib/buildsystems/CMakeLists.txt
+@@ -51,7 +51,8 @@
+ implemenation to `Ninja` This required changes to many CMake scripts.
+
+ ]]
+-cmake_minimum_required(VERSION 3.14)
++cmake_minimum_required(VERSION 3.15)
++cmake_policy(SET CMP0091 NEW)
+
+ #set the source directory to root of git
+ set(CMAKE_SOURCE_DIR ${CMAKE_CURRENT_LIST_DIR}/../..)
+@@ -157,7 +158,10 @@
+ include(CTest)
+
+ find_package(ZLIB REQUIRED)
+-find_package(CURL)
++find_library(CURL_LIBRARIES NAMES libcurl curl PATHS "${STATIC_ROOT}/lib" NO_DEFAULT_PATH REQUIRED)
++set(CURL_FOUND TRUE)
++set(CURL_INCLUDE_DIRS "${STATIC_ROOT}/include")
++add_compile_definitions(CURL_STATICLIB)
+ find_package(EXPAT)
+ find_package(Iconv)
+
+@@ -258,11 +262,11 @@
+ 			BINDIR="bin")
+
+ if(WIN32)
+-	set(FALLBACK_RUNTIME_PREFIX /mingw64)
++	set(FALLBACK_RUNTIME_PREFIX /Git)
+ 	# Move system config into top-level /etc/
+ 	add_compile_definitions(FALLBACK_RUNTIME_PREFIX="${FALLBACK_RUNTIME_PREFIX}"
+-		ETC_GITATTRIBUTES="../etc/gitattributes"
+-		ETC_GITCONFIG="../etc/gitconfig")
++		ETC_GITATTRIBUTES="etc/gitattributes"
++		ETC_GITCONFIG="etc/gitconfig")
+ else()
+ 	set(FALLBACK_RUNTIME_PREFIX /home/$ENV{USER})
+ 	add_compile_definitions(FALLBACK_RUNTIME_PREFIX="${FALLBACK_RUNTIME_PREFIX}"
+@@ -283,13 +287,6 @@
+ 				NOGDI OBJECT_CREATION_MODE=1 __USE_MINGW_ANSI_STDIO=0
+ 				OVERRIDE_STRDUP MMAP_PREVENTS_DELETE USE_WIN32_MMAP
+ 				HAVE_WPGMPTR HAVE_RTLGENRANDOM)
+-	if(CMAKE_GENERATOR_PLATFORM STREQUAL "x64")
+-		add_compile_definitions(ENSURE_MSYSTEM_IS_SET="UCRT64" MINGW_PREFIX="ucrt64")
+-	elseif(CMAKE_GENERATOR_PLATFORM STREQUAL "arm64")
+-		add_compile_definitions(ENSURE_MSYSTEM_IS_SET="CLANGARM64" MINGW_PREFIX="clangarm64")
+-	elseif(CMAKE_GENERATOR_PLATFORM STREQUAL "x86")
+-		add_compile_definitions(ENSURE_MSYSTEM_IS_SET="MINGW32" MINGW_PREFIX="mingw32")
+-	endif()
+ 	list(APPEND compat_SOURCES
+ 		compat/mingw.c
+ 		compat/winansi.c
+@@ -789,7 +786,13 @@
+
+ list(TRANSFORM git_SOURCES PREPEND "${CMAKE_SOURCE_DIR}/")
+ add_executable(git ${CMAKE_SOURCE_DIR}/git.c ${git_SOURCES})
+-target_link_libraries(git common-main)
++target_sources(git PRIVATE
++	${CMAKE_SOURCE_DIR}/remote-curl.c
++	${CMAKE_SOURCE_DIR}/http.c
++	${CMAKE_SOURCE_DIR}/http-walker.c
++	${CMAKE_SOURCE_DIR}/contrib/credential/wincred/git-credential-wincred.c)
++target_link_libraries(git common-main ${CURL_LIBRARIES}
++	advapi32 bcrypt crypt32 iphlpapi normaliz secur32 ws2_32 wldap32)
+
+ add_executable(git-daemon ${CMAKE_SOURCE_DIR}/daemon.c)
+ target_link_libraries(git-daemon common-main)

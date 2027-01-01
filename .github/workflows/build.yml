@@ -39,9 +39,11 @@ jobs:
           path: build-config
           persist-credentials: false
 
-      - name: Replace upstream prefix probing with native Windows paths
+      - name: Patch the build driver and Git sources
         run: |
-          copy /y build-config\patches\0007-portable-runtime-prefix.patch patches\0003-system-prefix-relocate-wpm-flat-layout.patch
+          git apply build-config/patches/build-single-file.patch || exit /b 1
+          ren patches\0003-system-prefix-relocate-wpm-flat-layout.patch old-prefix.disabled || exit /b 1
+          copy /y build-config\patches\0007-standalone.patch patches\
 
       - name: Set up uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -53,16 +55,14 @@ jobs:
         id: ports
         with:
           path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
-          key: niu-git-vcpkg-x64-v1-${{ github.run_id }}
-          restore-keys: niu-git-vcpkg-x64-v1-
+          key: git-static-mt-x64-v1-${{ github.run_id }}
+          restore-keys: git-static-mt-x64-v1-
 
       - name: Build dependencies
         run: |
           if not exist "%VCPKG_DEFAULT_BINARY_CACHE%" mkdir "%VCPKG_DEFAULT_BINARY_CACHE%"
           "%NIUGIT_VCPKG_ROOT%\vcpkg.exe" install --clean-after-build ^
-            curl:x64-windows expat:x64-windows ^
-            zlib:x64-windows libiconv:x64-windows ^
-            zlib:x64-windows-static-md libiconv:x64-windows-static-md || exit /b 1
+            curl[core,ssl,sspi]:x64-windows-static zlib:x64-windows-static libiconv:x64-windows-static || exit /b 1
 
       - name: Save MSVC dependencies
         if: matrix.isa == 'AVX2' && steps.ports.outputs.cache-hit != 'true'
@@ -83,7 +83,7 @@ jobs:
           compile-para: /arch:${{ matrix.isa }} /Os /GF
           link-para: /DEBUG:NONE
 
-      - name: Build native Git and Windows credential helper
+      - name: Build standalone Git with Schannel
         env:
           CMAKE_GENERATOR: Ninja
           CMAKE_BUILD_TYPE: Release
@@ -91,71 +91,62 @@ jobs:
           set "PATH=%FILTERED_TOOLS%\x64;%PATH%;%ProgramFiles%\Git\bin"
           rem vcpkg zlib 1.4 renamed the import library. Pin the static archive.
           set "CMAKE_TOOLCHAIN_FILE=%RUNNER_TEMP%\static-zlib.cmake"
-          for %%L in ("%NIUGIT_VCPKG_ROOT%\installed\x64-windows-static-md\lib\*z*.lib") do (
+          for %%L in ("%NIUGIT_VCPKG_ROOT%\installed\x64-windows-static\lib\*z*.lib") do (
             >"%CMAKE_TOOLCHAIN_FILE%" echo set^(ZLIB_LIBRARY [=[%%~fL]=] CACHE FILEPATH "Static zlib" FORCE^)
           )
           if not exist "%CMAKE_TOOLCHAIN_FILE%" exit /b 1
           type "%CMAKE_TOOLCHAIN_FILE%"
-          rem Keep the selected MSVC and SDK when build.py invokes vcvars for wincred.
-          set "VCVARS=%RUNNER_TEMP%\use-msvc.cmd"
-          >"%VCVARS%" echo @where cl.exe
-          uv run --no-project --python 3.13 python scripts/build.py --prepare --arch x64 || exit /b 1
-          uv run --no-project --python 3.13 python scripts/check-dist.py dist --require-dumpbin || exit /b 1
-          copy /y src\COPYING dist\COPYING.txt || exit /b 1
-          echo https://github.com/%PROJECT_REPOSITORY%/tree/%PROJECT_VERSION%>dist\Source.txt
-          echo https://github.com/git-for-windows/git/tree/v%NIUGIT_BUILD_VERSION%>>dist\Source.txt
-          echo %GITHUB_SERVER_URL%/%GITHUB_REPOSITORY%/tree/%GITHUB_SHA%/patches>>dist\Source.txt
+          uv run --no-project --python 3.13 python scripts/build.py --prepare --arch x64 --single-file || exit /b 1
+          uv run --no-project --python 3.13 python build-config/scripts/check-branding.py dist || exit /b 1
+          uv run --no-project --python 3.13 python build-config/scripts/check-imports.py dist\git.exe || exit /b 1
 
-      - name: Package native Windows layout
-        run: uv run --no-project --python 3.13 python build-config/scripts/package.py dist package
-
-      - name: Check all packaged PE binaries for branding
-        run: uv run --no-project --python 3.13 python build-config/scripts/check-branding.py package
-
-      - name: Verify binaries
+      - name: Verify binary
         uses: emmettlu/setup-msvc/verify@v4
         with:
-          files: |
-            package/cmd/git.exe
-            package/core/git-credential-wincred.exe
-            package/core/git-remote-https.exe
-          forbidden: |
-            libz.dll
-            msys-2.0.dll
-            cygwin1.dll
+          files: dist/git.exe
 
-      - name: Exercise Git without Git Bash on PATH
+      - name: Test in isolation without a shell, templates or DLLs
         if: matrix.isa == 'AVX2'
         run: |
-          set "PATH=%CD%\package\cmd;%SystemRoot%\System32;%SystemRoot%"
+          set "PATH=%CD%\dist;%SystemRoot%\System32;%SystemRoot%"
           set "GIT_CONFIG_GLOBAL=NUL"
+          set "GIT_CONFIG_NOSYSTEM=1"
           git version --build-options || exit /b 1
-          set "BUILT_VERSION="
           for /f "delims=" %%V in ('git --version') do set "BUILT_VERSION=%%V"
           if not "%BUILT_VERSION%"=="git version %NIUGIT_BUILD_VERSION%" exit /b 1
-          git --exec-path || exit /b 1
-          git config --system --get http.sslBackend | findstr /i schannel || exit /b 1
-          git init sample || exit /b 1
-          if not exist sample\.git\hooks\pre-commit.sample exit /b 1
+          git init -b main sample || exit /b 1
           echo native>sample\file.txt
           git -C sample add file.txt || exit /b 1
           git -C sample -c user.name=Test -c user.email=test@example.org commit -m test || exit /b 1
-          git -C sample fsck || exit /b 1
-          git ls-remote https://github.com/%PROJECT_REPOSITORY%.git HEAD || exit /b 1
-
+          git clone --no-local sample clone || exit /b 1
+          git -C clone fsck || exit /b 1
+          git -C clone push origin HEAD:refs/heads/test || exit /b 1
+          git -C clone submodule status || exit /b 1
+          set "GIT_TRACE=%CD%\trace.txt"
           git clone --depth 1 https://github.com/%PROJECT_REPOSITORY%.git https-clone || exit /b 1
           if not exist https-clone\scripts\build.py exit /b 1
+          findstr /i /c:"HTTPS backend: Schannel" trace.txt || exit /b 1
 
-      - name: Test local transport with an external shell
+      - name: Publish source and license information separately
         if: matrix.isa == 'AVX2'
         run: |
-          set "PATH=%CD%\package\cmd;%ProgramFiles%\Git\bin;%SystemRoot%\System32;%SystemRoot%"
-          git clone --no-local sample clone || exit /b 1
-          fc /b sample\file.txt clone\file.txt || exit /b 1
+          mkdir notices
+          copy /y src\COPYING notices\COPYING.txt || exit /b 1
+          echo https://github.com/%PROJECT_REPOSITORY%/tree/%PROJECT_VERSION%>notices\Source.txt
+          echo https://github.com/git-for-windows/git/tree/v%NIUGIT_BUILD_VERSION%>>notices\Source.txt
+          echo %GITHUB_SERVER_URL%/%GITHUB_REPOSITORY%/tree/%GITHUB_SHA%/patches>>notices\Source.txt
+          for %%D in (curl libiconv zlib) do copy /y "%NIUGIT_VCPKG_ROOT%\installed\x64-windows-static\share\%%D\copyright" notices\%%D.txt || exit /b 1
+
+      - uses: actions/upload-artifact@v7
+        if: matrix.isa == 'AVX2'
+        with:
+          name: git-notices
+          path: notices/
+          if-no-files-found: error
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
           name: git_${{ runner.os }}-${{ matrix.isa }}
-          path: package/
+          path: dist/git.exe
           if-no-files-found: error
