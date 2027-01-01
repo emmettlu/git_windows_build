@@ -21,6 +21,7 @@ jobs:
     env:
       PROJECT_REPOSITORY: unixwin/niu-git
       PROJECT_VERSION: v2.56.0.3
+      NIUGIT_BUILD_VERSION: 2.56.0.windows.4
       NIUGIT_VCPKG_ROOT: C:\vcpkg
       VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\.vcpkg-cache
 
@@ -31,6 +32,15 @@ jobs:
           repository: ${{ env.PROJECT_REPOSITORY }}
           ref: 9df37d21f896569f880280d7a26b7b249d7465ce
           persist-credentials: false
+
+      - name: Check out downstream patches
+        uses: actions/checkout@v6
+        with:
+          path: build-config
+          persist-credentials: false
+
+      - name: Add portable runtime patch to the upstream series
+        run: copy /y build-config\patches\0007-portable-runtime-prefix.patch patches\
 
       - name: Set up uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -92,7 +102,11 @@ jobs:
           uv run --no-project --python 3.13 python scripts/check-dist.py dist --require-dumpbin || exit /b 1
           copy /y src\COPYING dist\COPYING.txt || exit /b 1
           echo https://github.com/%PROJECT_REPOSITORY%/tree/%PROJECT_VERSION%>dist\Source.txt
-          echo https://github.com/git-for-windows/git/tree/v2.56.0.windows.4>>dist\Source.txt
+          echo https://github.com/git-for-windows/git/tree/v%NIUGIT_BUILD_VERSION%>>dist\Source.txt
+          echo %GITHUB_SERVER_URL%/%GITHUB_REPOSITORY%/tree/%GITHUB_SHA%/patches>>dist\Source.txt
+
+      - name: Check all packaged PE binaries for branding
+        run: uv run --no-project --python 3.13 python build-config/scripts/check-branding.py dist
 
       - name: Verify binaries
         uses: emmettlu/setup-msvc/verify@v3
@@ -112,6 +126,7 @@ jobs:
           set "PATH=%CD%\dist\mingw64\bin;%SystemRoot%\System32;%SystemRoot%"
           set "GIT_CONFIG_GLOBAL=NUL"
           git version --build-options || exit /b 1
+          git --version | findstr /x /l /c:"git version %NIUGIT_BUILD_VERSION%" || exit /b 1
           git init sample || exit /b 1
           echo native>sample\file.txt
           git -C sample add file.txt || exit /b 1

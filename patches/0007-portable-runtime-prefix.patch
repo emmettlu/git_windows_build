@@ -1,0 +1,15 @@
+From: emmettlu
+Subject: [PATCH] Use only the portable mingw64 runtime layout
+
+The Windows package ships its payload at <root>/mingw64. Keep the
+upward search for cmd/git.exe but omit the unrelated WPM prefix.
+
+--- a/exec-cmd.c
++++ b/exec-cmd.c
+@@ -64,5 +64,5 @@
+ 	for (up = 0; up < 4; up++) {
+ 		static const char *const payloads[] = {
+-			"opt/niugit/mingw64", "mingw64"
++			"mingw64"
+ 		};
+ 		const char *slash;
