@@ -89,6 +89,13 @@ jobs:
           CMAKE_BUILD_TYPE: Release
         run: |
           set "PATH=%FILTERED_TOOLS%\x64;%PATH%;%ProgramFiles%\Git\bin"
+          rem Static libcurl was compiled with the runner SDK. Use only its
+          rem volatile memory support archive, keeping all SDK paths on 19041.
+          mkdir "%RUNNER_TEMP%\curl-support" || exit /b 1
+          for /d %%S in ("%ProgramFiles(x86)%\Windows Kits\10\Lib\10.*") do (
+            if exist "%%S\um\x64\volatileaccessu.lib" copy /y "%%S\um\x64\volatileaccessu.lib" "%RUNNER_TEMP%\curl-support\"
+          )
+          set "LIB=%LIB%;%RUNNER_TEMP%\curl-support"
           rem vcpkg zlib 1.4 renamed the import library. Pin the static archive.
           set "CMAKE_TOOLCHAIN_FILE=%RUNNER_TEMP%\static-zlib.cmake"
           for %%L in ("%NIUGIT_VCPKG_ROOT%\installed\x64-windows-static\lib\*z*.lib") do (
