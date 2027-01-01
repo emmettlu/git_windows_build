@@ -1,0 +1,112 @@
+name: Build
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.isa }})
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        isa: [AVX2, AVX512]
+    defaults:
+      run:
+        shell: cmd
+    env:
+      PROJECT_REPOSITORY: unixwin/niu-git
+      PROJECT_VERSION: v2.56.0.3
+      NIUGIT_VCPKG_ROOT: C:\vcpkg
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\.vcpkg-cache
+
+    steps:
+      - name: Check out niu-git
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ env.PROJECT_REPOSITORY }}
+          ref: 9df37d21f896569f880280d7a26b7b249d7465ce
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10
+        with:
+          enable-cache: false
+
+      - name: Cache MSVC dependencies
+        uses: actions/cache@v5
+        with:
+          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+          key: niu-git-vcpkg-x64-v1-${{ github.run_id }}
+          restore-keys: niu-git-vcpkg-x64-v1-
+
+      - name: Build dependencies
+        run: |
+          if not exist "%VCPKG_DEFAULT_BINARY_CACHE%" mkdir "%VCPKG_DEFAULT_BINARY_CACHE%"
+          "%NIUGIT_VCPKG_ROOT%\vcpkg.exe" install --clean-after-build ^
+            curl[core,schannel]:x64-windows expat:x64-windows ^
+            zlib:x64-windows libiconv:x64-windows ^
+            zlib:x64-windows-static-md libiconv:x64-windows-static-md || exit /b 1
+
+      - name: Set up Windows SDK
+        uses: emmettlu/setup-winsdk@v2
+        with:
+          version: 10.0.19041.0
+
+      - name: Set up MSVC
+        uses: emmettlu/setup-msvc@v3
+        with:
+          version: 143
+          compile-para: /arch:${{ matrix.isa }} /Os /GF
+          link-para: /DEBUG:NONE
+
+      - name: Build native Git and Windows credential helper
+        env:
+          CMAKE_GENERATOR: Ninja
+          CMAKE_BUILD_TYPE: Release
+        run: |
+          set "PATH=%FILTERED_TOOLS%\x64;%PATH%;%ProgramFiles%\Git\bin"
+          rem Keep the selected MSVC and SDK when build.py invokes vcvars for wincred.
+          set "VCVARS=%RUNNER_TEMP%\use-msvc.cmd"
+          >"%VCVARS%" echo @where cl.exe
+          uv run --no-project --python 3.13 python scripts/build.py --prepare --arch x64 || exit /b 1
+          uv run --no-project --python 3.13 python scripts/check-dist.py dist --require-dumpbin || exit /b 1
+          copy /y src\COPYING dist\COPYING.txt || exit /b 1
+          echo https://github.com/%PROJECT_REPOSITORY%/tree/%PROJECT_VERSION%>dist\Source.txt
+          echo https://github.com/git-for-windows/git/tree/v2.56.0.windows.4>>dist\Source.txt
+
+      - name: Verify binaries
+        uses: emmettlu/setup-msvc/verify@v3
+        with:
+          files: |
+            dist/mingw64/bin/git.exe
+            dist/mingw64/libexec/git-core/git-credential-wincred.exe
+            dist/mingw64/libexec/git-core/git-remote-https.exe
+          forbidden: |
+            msys-2.0.dll
+            cygwin1.dll
+
+      - name: Exercise Git without Git Bash on PATH
+        if: matrix.isa == 'AVX2'
+        run: |
+          set "PATH=%CD%\dist\mingw64\bin;%SystemRoot%\System32;%SystemRoot%"
+          set "GIT_CONFIG_GLOBAL=NUL"
+          git version --build-options || exit /b 1
+          git init sample || exit /b 1
+          echo native>sample\file.txt
+          git -C sample add file.txt || exit /b 1
+          git -C sample -c user.name=Test -c user.email=test@example.org commit -m test || exit /b 1
+          git clone --no-local sample clone || exit /b 1
+          fc /b sample\file.txt clone\file.txt || exit /b 1
+          git ls-remote https://github.com/%PROJECT_REPOSITORY%.git HEAD || exit /b 1
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: git_${{ runner.os }}-${{ matrix.isa }}
+          path: dist/
+          if-no-files-found: error
