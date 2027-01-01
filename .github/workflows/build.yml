@@ -126,7 +126,9 @@ jobs:
           set "PATH=%CD%\dist\mingw64\bin;%SystemRoot%\System32;%SystemRoot%"
           set "GIT_CONFIG_GLOBAL=NUL"
           git version --build-options || exit /b 1
-          git --version | findstr /x /l /c:"git version %NIUGIT_BUILD_VERSION%" || exit /b 1
+          set "BUILT_VERSION="
+          for /f "delims=" %%V in ('git --version') do set "BUILT_VERSION=%%V"
+          if not "%BUILT_VERSION%"=="git version %NIUGIT_BUILD_VERSION%" exit /b 1
           git init sample || exit /b 1
           echo native>sample\file.txt
           git -C sample add file.txt || exit /b 1
