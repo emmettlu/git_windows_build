@@ -116,9 +116,18 @@ jobs:
           echo native>sample\file.txt
           git -C sample add file.txt || exit /b 1
           git -C sample -c user.name=Test -c user.email=test@example.org commit -m test || exit /b 1
+          git -C sample fsck || exit /b 1
+          git ls-remote https://github.com/%PROJECT_REPOSITORY%.git HEAD || exit /b 1
+
+          git clone --depth 1 https://github.com/%PROJECT_REPOSITORY%.git https-clone || exit /b 1
+          if not exist https-clone\scripts\build.py exit /b 1
+
+      - name: Test local transport with an external shell
+        if: matrix.isa == 'AVX2'
+        run: |
+          set "PATH=%CD%\dist\mingw64\bin;%ProgramFiles%\Git\bin;%SystemRoot%\System32;%SystemRoot%"
           git clone --no-local sample clone || exit /b 1
           fc /b sample\file.txt clone\file.txt || exit /b 1
-          git ls-remote https://github.com/%PROJECT_REPOSITORY%.git HEAD || exit /b 1
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
