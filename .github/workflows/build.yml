@@ -38,7 +38,8 @@ jobs:
           enable-cache: false
 
       - name: Cache MSVC dependencies
-        uses: actions/cache@v5
+        uses: actions/cache/restore@v5
+        id: ports
         with:
           path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
           key: niu-git-vcpkg-x64-v1-${{ github.run_id }}
@@ -48,9 +49,16 @@ jobs:
         run: |
           if not exist "%VCPKG_DEFAULT_BINARY_CACHE%" mkdir "%VCPKG_DEFAULT_BINARY_CACHE%"
           "%NIUGIT_VCPKG_ROOT%\vcpkg.exe" install --clean-after-build ^
-            curl[core,schannel]:x64-windows expat:x64-windows ^
+            curl:x64-windows expat:x64-windows ^
             zlib:x64-windows libiconv:x64-windows ^
             zlib:x64-windows-static-md libiconv:x64-windows-static-md || exit /b 1
+
+      - name: Save MSVC dependencies
+        if: matrix.isa == 'AVX2' && steps.ports.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+          key: ${{ steps.ports.outputs.cache-primary-key }}
 
       - name: Set up Windows SDK
         uses: emmettlu/setup-winsdk@v2
