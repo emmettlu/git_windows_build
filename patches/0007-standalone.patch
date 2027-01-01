@@ -245,7 +245,7 @@ template directories but omit the install-time template defaults.
  	list(APPEND compat_SOURCES
  		compat/mingw.c
  		compat/winansi.c
-@@ -789,7 +786,13 @@
+@@ -789,7 +786,17 @@
 
  list(TRANSFORM git_SOURCES PREPEND "${CMAKE_SOURCE_DIR}/")
  add_executable(git ${CMAKE_SOURCE_DIR}/git.c ${git_SOURCES})
@@ -257,6 +257,10 @@ template directories but omit the install-time template defaults.
 +	${CMAKE_SOURCE_DIR}/contrib/credential/wincred/git-credential-wincred.c)
 +target_link_libraries(git common-main ${CURL_LIBRARIES}
 +	advapi32 bcrypt crypt32 iphlpapi normaliz secur32 ws2_32 wldap32)
++
++# This distribution builds only git.exe. Do not register standalone helpers,
++# Perl/Python/shell generators, or the multi-file install rules below.
++return()
 
  add_executable(git-daemon ${CMAKE_SOURCE_DIR}/daemon.c)
  target_link_libraries(git-daemon common-main)
