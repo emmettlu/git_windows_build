@@ -78,6 +78,13 @@ jobs:
           CMAKE_BUILD_TYPE: Release
         run: |
           set "PATH=%FILTERED_TOOLS%\x64;%PATH%;%ProgramFiles%\Git\bin"
+          rem vcpkg zlib 1.4 renamed the import library. Pin the static archive.
+          set "CMAKE_TOOLCHAIN_FILE=%RUNNER_TEMP%\static-zlib.cmake"
+          for %%L in ("%NIUGIT_VCPKG_ROOT%\installed\x64-windows-static-md\lib\*z*.lib") do (
+            >"%CMAKE_TOOLCHAIN_FILE%" echo set^(ZLIB_LIBRARY [=[%%~fL]=] CACHE FILEPATH "Static zlib" FORCE^)
+          )
+          if not exist "%CMAKE_TOOLCHAIN_FILE%" exit /b 1
+          type "%CMAKE_TOOLCHAIN_FILE%"
           rem Keep the selected MSVC and SDK when build.py invokes vcvars for wincred.
           set "VCVARS=%RUNNER_TEMP%\use-msvc.cmd"
           >"%VCVARS%" echo @where cl.exe
@@ -95,6 +102,7 @@ jobs:
             dist/mingw64/libexec/git-core/git-credential-wincred.exe
             dist/mingw64/libexec/git-core/git-remote-https.exe
           forbidden: |
+            libz.dll
             msys-2.0.dll
             cygwin1.dll
 
